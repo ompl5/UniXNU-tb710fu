@@ -1,0 +1,122 @@
+name: TB710FU Intel cross-build (NativeMetal arm64e)
+on:
+  push:
+    branches: ['exp/pl360-a5a040f-intel-cross']
+    paths: ['.github/workflows/macos-gpu-addon-intel.yml']
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-intel-macos-gpu-addon
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  GPU_ADDON_BUDGET: 12582912
+
+jobs:
+  gpu-addon:
+    name: macos27 NativeMetal V2 (A750, zero Vulkan)
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - name: Verify Intel host and Apple cross compiler
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          printf 'Host %s, target arm64e\n' "$(uname -m)"
+          printf 'int tb710fu_cross_arch(void) { return 1; }\n' |
+            xcrun --sdk macosx clang -arch arm64e -x c -c - -o "$RUNNER_TEMP/tb710fu-cross.o"
+          xcrun lipo "$RUNNER_TEMP/tb710fu-cross.o" -verify_arch arm64e
+          file "$RUNNER_TEMP/tb710fu-cross.o"
+      - name: Check out TB710FU repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned NativeMetal GPU driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          path: external/NativeMetal
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
+        run: |
+          set -euo pipefail
+          brew install llvm bison ninja
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 --version
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Restore cached arm64e Mesa compiler-only archives
+        id: cache-mesa
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            .work/mesa-src
+            .work/mesa-compiler-macos27
+          key: mesa-compiler-X64-to-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
+
+      - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
+        run: |
+          set -euo pipefail
+          args=(
+            --source external/NativeMetal
+            --framework .work/UniXNU
+            --mesa-src .work/mesa-src
+            --mesa-build .work/mesa-compiler-macos27
+            --out build/tb710fu-native-metal-v2
+            --work .work/native-metal-v2-work
+            --budget-bytes "${GPU_ADDON_BUDGET}"
+          )
+          args+=(--publish)
+          python3 scripts/build-tb710fu-native-metal-v2.py "${args[@]}"
+          tar -czf build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz \
+            -C build/tb710fu-native-metal-v2 NativeAdrenoMetal.bundle
+
+      - name: Step summary
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          r = json.loads(pathlib.Path('build/tb710fu-native-metal-v2/report.json').read_text())
+          print('## NativeAdrenoMetalV2 (Zero Vulkan / Zero Turnip / Zero m2v)')
+          print(f"- driver_rev: `{r['driver_rev']}`")
+          print(f"- executable: `{r['executable_bytes']}` B (`{r['signed_executable_sha256'][:16]}...`)")
+          print(f"- addon: `{r['addon']}` (`{r['addon_bytes']}` B / budget `{r['budget_bytes']}` B)")
+          print(f"- publish marker: `{r['publish']}`")
+          print(f"- CDHash (4 KiB): `{r['cdhash']}`")
+          PY
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-native-metal-v2-${{ github.run_id }}
+          path: |
+            build/tb710fu-native-metal-v2/gpuaddon.bin
+            build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz
+            build/tb710fu-native-metal-v2/report.json
+          if-no-files-found: error
+          retention-days: 5
