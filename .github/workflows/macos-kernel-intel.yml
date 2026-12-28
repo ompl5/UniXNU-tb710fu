@@ -73,14 +73,37 @@ jobs:
         with:
           path: ~/Library/Caches/Homebrew
           key: brew-bottles-macos26-X64-llvm-lld-mtools-dtc-unifdef-v1
-      - name: Install the official host tools
+      - name: Check image LLVM 20 and XNU host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          # The x86_64 image already carries LLVM 20. Do not build LLVM from source.
+          llvm20=/usr/local/opt/llvm@20
+          if [[ ! -x "$llvm20/bin/llvm-objcopy" ]]; then
+            llvm20="$(brew --prefix llvm@20)"
+          fi
+          "$llvm20/bin/llvm-objcopy" --version
+          "$llvm20/bin/llvm-nm" --version
+          "$llvm20/bin/llvm-nm" --version | grep -E 'version 20[.]'
+          "$llvm20/bin/llvm-objcopy" --redefine-sym=_tb710fu_cross_arch=_tb710fu_llvm_check \
+            "$RUNNER_TEMP/tb710fu-cross.o" "$RUNNER_TEMP/tb710fu-llvm.o"
+          xcrun lipo "$RUNNER_TEMP/tb710fu-llvm.o" -verify_arch arm64e
+          "$llvm20/bin/llvm-nm" "$RUNNER_TEMP/tb710fu-llvm.o" | grep -F _tb710fu_llvm_check
+          ninja --version
+          cmake --version
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          # The Wi-Fi archive builder resolves brew --prefix llvm, and the framework
+          # uses /usr/local/opt/llvm/bin. Only supply a missing alias on this hosted VM.
           if ! command -v unifdef >/dev/null; then
-            brew install unifdef
+            brew install --force-bottle unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
+          llvm_prefix="$(brew --prefix llvm)"
+          if [[ ! -e "$llvm_prefix" && ! -L "$llvm_prefix" ]]; then
+            ln -s "$llvm20" "$llvm_prefix"
+          fi
+          test "$llvm_prefix/bin/llvm-objcopy" -ef "$llvm20/bin/llvm-objcopy"
+          test "$llvm_prefix/bin/llvm-nm" -ef "$llvm20/bin/llvm-nm"
+          # This job builds XNU, not the UEFI firmware or a FAT image.
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
