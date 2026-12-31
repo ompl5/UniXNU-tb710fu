@@ -1,0 +1,118 @@
+name: TB710FU 3d3f3de code signature check
+on:
+  push:
+    branches:
+      - 'verify/3d3f3de-wifi-hal'
+    paths:
+      - '.github/workflows/verify-3d3f3de.yml'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'ompl5/UniXNU-tb710fu' && github.event.repository.private == false && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 6
+    steps:
+      - name: Verify prelink Wi-Fi and audio with Apple codesign
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          python3 -I -B - <<'PY'
+          import hashlib, io, json, os, platform, re, stat, struct, subprocess, tempfile, zipfile
+          from pathlib import Path
+
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          repo = 'ompl5/UniXNU-tb710fu'
+          commit = '3d3f3dec7df6b1320e05e8cfc399beea92ab3bcf'
+          run, artifact = 52937964405, 18319152335
+          expected = '881cb56113754f43abefe944e2cf0e73a5bc7a7ec8cda44e4107cb75b6758e60'
+          wifi = 'wifi/unixnu-wpa_supplicant'
+          bundle = 'audio-hal/Tb710fuAudio.driver'
+          audio = bundle + '/Contents/MacOS/Tb710fuAudio'
+          pins = {
+              wifi: 'ed71bfdd1297077e8fa93346686827590398c49424e1a45f6398a336e97d03b9',
+              audio: 'b237d713d8eafc27fff415f996f98a40b2c5a93fea3a80744fc7433eece98039',
+              bundle + '/Contents/Info.plist': '7316cb1088447fa357ce5b22d082cf01a7ca33782bd8b11cf1fca08659b0bee3',
+              bundle + '/Contents/_CodeSignature/CodeResources': '6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b',
+          }
+
+          def extract(raw, folder):
+              require(len(raw) == 41804600 and sha(raw) == expected, 'ZIP mismatch')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(len(set(z.namelist())) == len(z.namelist()), 'duplicate ZIP entry')
+                  native = json.loads(z.read('native-input.json'))
+                  require(native['native_run_revision'] == commit and native['native_run_id'] == run, 'build mismatch')
+                  for name, digest in pins.items():
+                      meta = z.getinfo(name)
+                      require(meta.orig_filename == name and stat.S_IFMT(meta.external_attr >> 16) in (0, stat.S_IFREG)
+                              and 0 < meta.file_size <= 5000000, 'invalid ZIP member')
+                      blob = z.read(meta)
+                      require(sha(blob) == digest, 'member mismatch')
+                      path = folder / name
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      with path.open('xb') as f:
+                          f.write(blob)
+                      path.chmod(0o755 if name in (wifi, audio) else 0o644)
+
+          def verify(folder, subject, binary):
+              path = folder / binary
+              data = path.read_bytes()
+              magic, cpu, subtype = struct.unpack_from('<III', data)
+              require(magic == 0xfeedfacf and cpu == 0x100000c and (subtype & 0xffffff) == 2, 'not thin arm64e')
+              program = '/usr/bin/codesign'
+              def invoke(*args):
+                  return subprocess.run([program, *args, subject], cwd=folder, text=True,
+                                        capture_output=True, timeout=45)
+              check = invoke('--verify','--strict','--all-architectures','--verbose=2')
+              info = invoke('--display','--verbose=4')
+              diagnostic = (check.stdout + check.stderr).replace(str(folder), '<TEMP>').strip()
+              print('Apple codesign', subject, 'verify rc', check.returncode, diagnostic[:1000], flush=True)
+              meta = {}
+              for key in ('CDHash','Page size','Identifier','Hash type'):
+                  found = re.search(r'(?m)^' + key + r'=([^\r\n ]+)', info.stderr + info.stdout)
+                  meta[key] = found.group(1) if found else ''
+              return dict(rc=check.returncode, display=info.returncode, sha256=sha(data), diagnostic=diagnostic[:500],
+                          cpu_subtype=hex(subtype), cdhash=meta['CDHash'], identifier=meta['Identifier'],
+                          page=meta['Page size'], hash_type=meta['Hash type'])
+
+          def main():
+              require(platform.system() == 'Darwin' and platform.machine() == 'arm64' and os.environ['GITHUB_REPOSITORY'] == repo, 'wrong host')
+              def api(suffix):
+                  return subprocess.check_output(['gh','api','--hostname','github.com','--method','GET',
+                                                 'repos/'+repo+'/actions/'+suffix],timeout=90)
+              key = 'artifacts/' + str(artifact)
+              record = json.loads(api(key))
+              origin = record['workflow_run']
+              require(record['id'] == artifact and not record['expired'] and record['digest'] == 'sha256:' + expected
+                      and origin['id'] == run and origin['head_sha'] == commit, 'wrong source archive')
+              raw = api(key+'/zip')
+              os.environ.pop('GH_TOKEN', None)
+              with tempfile.TemporaryDirectory() as td:
+                  folder = Path(td)
+                  extract(raw, folder)
+                  results = {'wifi': verify(folder,wifi,wifi), 'audio': verify(folder,bundle,audio)}
+                  require(all(sha((folder / n).read_bytes()) == h for n,h in pins.items()), 'post-check mismatch')
+              os_version = subprocess.check_output(['/usr/bin/sw_vers','-productVersion'],text=True).strip()
+              build = subprocess.check_output(['/usr/bin/sw_vers','-buildVersion'],text=True).strip()
+              report = dict(macOS=os_version, build=build, machine=platform.machine(), source=run,
+                            archive=artifact, zip_sha256=sha(raw), head=os.environ['GITHUB_SHA'],
+                            job_run=int(os.environ['GITHUB_RUN_ID']), unchanged=True, results=results)
+              print('TB710FU_CODESIGN_EVIDENCE=' + json.dumps(report,sort_keys=True,separators=(',',':')),flush=True)
+              for row in results.values():
+                  require(row['rc'] == 0 and row['display'] == 0, 'strict verification failed')
+                  require(re.fullmatch(r'[0-9a-f]{40}',row['cdhash']) and row['page'] == '4096', 'signature metadata mismatch')
+
+          if __name__ == '__main__':
+              main()
+          PY
